@@ -406,8 +406,12 @@ export class ProjectService extends ApiFetchService {
 			// null turns it off), stored in Gauzy's project settings below.
 			const { estimate, ...projectInput } = input;
 
-			// Retrieve the project details from a remote source before building the update payload
-			const project = await this.getExternalProject(id, ['members']);
+			// Retrieve the project details (including member roles) before building the update payload
+			// so members-only updates preserve only flagged or MANAGER-role managers
+			const project = await this.getExternalProject(id, [
+				'members',
+				'members.role'
+			]);
 
 			if (!project) {
 				throw new BadRequestException('Project could not be found');

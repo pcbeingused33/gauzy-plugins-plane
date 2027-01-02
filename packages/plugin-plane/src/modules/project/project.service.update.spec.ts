@@ -1,9 +1,12 @@
 import 'reflect-metadata';
+import qs from 'qs';
 import {
 	BadGatewayException,
 	NotFoundException,
 	ValidationPipe
 } from '@nestjs/common';
+import { RolesEnum } from '@ever-gauzy/plugin-integration-plane-models';
+import { updateProjectInputTransformer } from '../../config/serializers/projects/projects.serializer';
 import { ProjectController } from './project.controller';
 import { ProjectService } from './project.service';
 import { UpdateProjectDTO } from './dto/update-project.dto';
@@ -24,18 +27,46 @@ const MEM_1 = '44444444-4444-4444-8444-444444444444';
 const MEM_2 = '55555555-5555-4555-8555-555555555555';
 const ASSIGNEE_1 = '66666666-6666-4666-8666-666666666666';
 const ASSIGNEE_2 = '77777777-7777-4777-8777-777777777777';
+const ORDINARY_ROLE_MEM = '88888888-8888-4888-8888-888888888888';
 const CURRENT_EMPLOYEE_ID = '99999999-9999-4999-8999-999999999999';
+const VIEWER_ROLE_MEM = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const UNLOADED_ROLE_MEM = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const MANAGER_ROLE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const EMPLOYEE_ROLE_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const VIEWER_ROLE_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+const MANAGER_ROLE = { id: MANAGER_ROLE_ID, name: RolesEnum.MANAGER };
+const EMPLOYEE_ROLE = { id: EMPLOYEE_ROLE_ID, name: RolesEnum.EMPLOYEE };
+const VIEWER_ROLE = { id: VIEWER_ROLE_ID, name: RolesEnum.VIEWER };
 
 type PutCall = { path: string; body: Record<string, any> };
 
+function parseRequestedRelations(query?: string): Set<string> {
+	if (!query) return new Set();
+	const parsed = qs.parse(query) as Record<string, any>;
+	const raw = parsed.relations;
+	if (Array.isArray(raw)) {
+		return new Set(raw.map(String));
+	}
+	if (raw && typeof raw === 'object') {
+		return new Set(Object.values(raw).map(String));
+	}
+	return new Set();
+}
+
 /**
- * Gauzy stand-in mirroring `OrganizationProjectService.update` (`organization-project.service.ts`):
+ * Gauzy stand-in mirroring `OrganizationProjectService.update` and
+ * `updateOrganizationProjectMembers` (`organization-project.service.ts`):
+ * - GET populates `members` / `members.role` only when requested in `relations`;
  * - JSON PUT updates only the keys serialized in the request body;
- * - when either `memberIds` or `managerIds` is an array, both must be arrays (`[...memberIds, ...managerIds]`)
- *   and project membership + manager flags/roles are synchronized from them.
+ * - when either `memberIds` or `managerIds` is an array, both must be arrays
+ *   (`[...memberIds, ...managerIds]`), `role` is set to `MANAGER` or `null`,
+ *   and `isManager` stays separate from `role` unless `flagsManagers` is true
+ *   (`CHANGE_SELECTED_EMPLOYEE` permission).
  */
-function setup(overrides: Record<string, any> = {}) {
+function setup(
+	overrides: Record<string, any> = {},
+	{ flagsManagers = false }: { flagsManagers?: boolean } = {}
+) {
 	const stored: Record<string, any> = {
 		id: PROJECT_ID,
 		name: 'Private Project',
@@ -52,31 +83,66 @@ function setup(overrides: Record<string, any> = {}) {
 		tenantId: 'tenant',
 		organizationId: 'organization',
 		members: [
-			{ employeeId: LEAD_1, isManager: true, roleId: MANAGER_ROLE_ID },
+			{
+				employeeId: LEAD_1,
+				isManager: true,
+				roleId: MANAGER_ROLE_ID,
+				role: { ...MANAGER_ROLE }
+			},
 			{
 				employeeId: MGR_ROLE_ONLY,
 				isManager: false,
-				roleId: MANAGER_ROLE_ID
+				roleId: MANAGER_ROLE_ID,
+				role: { ...MANAGER_ROLE }
 			},
-			{ employeeId: MEM_1, isManager: false, roleId: null }
+			{
+				employeeId: ORDINARY_ROLE_MEM,
+				isManager: false,
+				roleId: EMPLOYEE_ROLE_ID,
+				role: { ...EMPLOYEE_ROLE }
+			},
+			{
+				employeeId: MEM_1,
+				isManager: false,
+				roleId: null,
+				role: null
+			}
 		],
 		...overrides
 	};
 	const puts: PutCall[] = [];
+
+	const cloneMember = (m: any) => ({
+		...m,
+		role: m.role ? { ...m.role } : null
+	});
 
 	const service: any = Object.create(ProjectService.prototype);
 	service.path = '/organization-projects';
 	Object.defineProperty(service, 'logger', {
 		value: { error: () => undefined, warn: () => undefined }
 	});
-	service.apiFetch = async ({ method, path, body }: any) => {
+	service.apiFetch = async ({ method, path, query, body }: any) => {
 		if (method === 'GET') {
-			return {
-				data: {
-					...stored,
-					members: stored.members.map((m: any) => ({ ...m }))
-				}
-			};
+			const requestedRelations = parseRequestedRelations(query);
+			const includeMembers =
+				requestedRelations.has('members') ||
+				Array.from(requestedRelations).some((r) =>
+					r.startsWith('members.')
+				);
+			const includeMemberRole = requestedRelations.has('members.role');
+			const data: Record<string, any> = { ...stored };
+			if (includeMembers) {
+				data.members = stored.members.map((m: any) => {
+					const { role, ...columns } = m;
+					return includeMemberRole
+						? { ...columns, role: role ? { ...role } : null }
+						: { ...columns };
+				});
+			} else {
+				delete data.members;
+			}
+			return { data };
 		}
 		const sent = JSON.parse(JSON.stringify(body));
 		puts.push({ path, body: sent });
@@ -96,21 +162,33 @@ function setup(overrides: Record<string, any> = {}) {
 					'Both memberIds and managerIds must be arrays'
 				);
 			}
+			const existingByEmployee = new Map<string, any>(
+				stored.members.map((m: any) => [m.employeeId, m])
+			);
 			const managerSet = new Set(managerIds.filter(Boolean));
 			const employeeIds = Array.from(
 				new Set([...memberIds, ...managerIds].filter(Boolean))
 			);
-			stored.members = employeeIds.map((employeeId) => ({
-				employeeId,
-				isManager: managerSet.has(employeeId),
-				roleId: managerSet.has(employeeId) ? MANAGER_ROLE_ID : null
-			}));
+			stored.members = employeeIds.map((employeeId) => {
+				const existing = existingByEmployee.get(employeeId);
+				const isManager = managerSet.has(employeeId);
+				const newRole = isManager ? { ...MANAGER_ROLE } : null;
+				const flag = flagsManagers
+					? isManager
+					: isManager && !!existing?.isManager;
+				return {
+					employeeId,
+					isManager: flag,
+					roleId: newRole?.id ?? null,
+					role: newRole
+				};
+			});
 		}
 
 		return {
 			data: {
 				...stored,
-				members: stored.members.map((m: any) => ({ ...m }))
+				members: stored.members.map(cloneMember)
 			}
 		};
 	};
@@ -135,7 +213,7 @@ const parse = (body: object): Promise<UpdateProjectDTO> =>
 describe('ProjectService.update', () => {
 	it('archives and unarchives a private project without flipping visibility or replacing managers', async () => {
 		const { controller, puts, stored } = setup();
-		const initialMembers = stored.members.map((m: any) => ({ ...m }));
+		const initialMembers = JSON.parse(JSON.stringify(stored.members));
 
 		const archived = await controller.archive(PROJECT_ID);
 
@@ -170,7 +248,7 @@ describe('ProjectService.update', () => {
 
 	it('preserves visibility, untouched fields, and memberships on partial edits', async () => {
 		const { service, puts, stored } = setup();
-		const initialMembers = stored.members.map((m: any) => ({ ...m }));
+		const initialMembers = JSON.parse(JSON.stringify(stored.members));
 
 		const renamed = await service.update(
 			PROJECT_ID,
@@ -256,7 +334,7 @@ describe('ProjectService.update', () => {
 
 	it('updates visibility only when network is explicitly provided and ignores network: null', async () => {
 		const { service, puts, stored } = setup();
-		const initialMembers = stored.members.map((m: any) => ({ ...m }));
+		const initialMembers = JSON.parse(JSON.stringify(stored.members));
 
 		const madePublic = await service.update(
 			PROJECT_ID,
@@ -297,26 +375,47 @@ describe('ProjectService.update', () => {
 	});
 
 	it('updates project_lead while keeping all existing members and clears managerIds on null or empty string', async () => {
-		const { service, puts, stored } = setup();
+		const { service, puts, stored } = setup({}, { flagsManagers: true });
 
 		const reassigned = await service.update(
 			PROJECT_ID,
 			await parse({ project_lead: MEM_1 })
 		);
 
-		expect(puts[0].body.memberIds).toEqual([LEAD_1, MGR_ROLE_ONLY, MEM_1]);
-		expect(puts[0].body.managerIds).toEqual([MEM_1]);
-		expect(puts[0].body.public).toBe(false);
-		expect(stored.members.map((m: any) => m.employeeId)).toEqual([
+		expect(puts[0].body.memberIds).toEqual([
 			LEAD_1,
 			MGR_ROLE_ONLY,
+			ORDINARY_ROLE_MEM,
 			MEM_1
 		]);
-		expect(
-			stored.members
-				.filter((m: any) => m.isManager)
-				.map((m: any) => m.employeeId)
-		).toEqual([MEM_1]);
+		expect(puts[0].body.managerIds).toEqual([MEM_1]);
+		expect(puts[0].body.public).toBe(false);
+		expect(stored.members).toEqual([
+			{
+				employeeId: LEAD_1,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: MGR_ROLE_ONLY,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: ORDINARY_ROLE_MEM,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: MEM_1,
+				isManager: true,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			}
+		]);
 		expect(reassigned.project_lead).toBe(MEM_1);
 		expect(reassigned.network).toBe(0);
 
@@ -324,18 +423,122 @@ describe('ProjectService.update', () => {
 			PROJECT_ID,
 			await parse({ project_lead: null } as any)
 		);
-		expect(puts[1].body.memberIds).toEqual([LEAD_1, MGR_ROLE_ONLY, MEM_1]);
+		expect(puts[1].body.memberIds).toEqual([
+			LEAD_1,
+			MGR_ROLE_ONLY,
+			ORDINARY_ROLE_MEM,
+			MEM_1
+		]);
 		expect(puts[1].body.managerIds).toEqual([]);
 		expect(puts[1].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
 		expect(stored.members.filter((m: any) => m.isManager)).toEqual([]);
+		expect(stored.members.filter((m: any) => m.roleId !== null)).toEqual(
+			[]
+		);
 
 		await service.update(PROJECT_ID, await parse({ project_lead: '' }));
-		expect(puts[2].body.memberIds).toEqual([LEAD_1, MGR_ROLE_ONLY, MEM_1]);
+		expect(puts[2].body.memberIds).toEqual([
+			LEAD_1,
+			MGR_ROLE_ONLY,
+			ORDINARY_ROLE_MEM,
+			MEM_1
+		]);
 		expect(puts[2].body.managerIds).toEqual([]);
 		expect(puts[2].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
 	});
 
-	it('updates members without project_lead while preserving existing managers (isManager or roleId)', async () => {
+	it('updates members without project_lead while preserving flagged and role-only managers without promoting ordinary roles', async () => {
+		const { service, puts, stored } = setup();
+
+		await service.update(
+			PROJECT_ID,
+			await parse({
+				members: [ORDINARY_ROLE_MEM, MEM_1, { member_id: MEM_2 }]
+			})
+		);
+
+		expect(puts[0].body.memberIds).toEqual([
+			ORDINARY_ROLE_MEM,
+			MEM_1,
+			MEM_2
+		]);
+		expect(puts[0].body.managerIds).toEqual([LEAD_1, MGR_ROLE_ONLY]);
+		expect(puts[0].body.managerIds).not.toContain(ORDINARY_ROLE_MEM);
+		expect(puts[0].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
+		expect(puts[0].body.public).toBe(false);
+		expect(stored.members).toEqual([
+			{
+				employeeId: ORDINARY_ROLE_MEM,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: MEM_1,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: MEM_2,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: LEAD_1,
+				isManager: true,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			},
+			{
+				employeeId: MGR_ROLE_ONLY,
+				isManager: false,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			}
+		]);
+
+		await service.update(PROJECT_ID, await parse({ members: [] }));
+		expect(puts[1].body.memberIds).toEqual([]);
+		expect(puts[1].body.managerIds).toEqual([LEAD_1, MGR_ROLE_ONLY]);
+		expect(puts[1].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
+		expect(stored.members).toEqual([
+			{
+				employeeId: LEAD_1,
+				isManager: true,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			},
+			{
+				employeeId: MGR_ROLE_ONLY,
+				isManager: false,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			}
+		]);
+
+		await service.update(PROJECT_ID, await parse({ members: null } as any));
+		expect(puts[2].body.memberIds).toEqual([]);
+		expect(puts[2].body.managerIds).toEqual([LEAD_1, MGR_ROLE_ONLY]);
+		expect(puts[2].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
+		expect(stored.members).toEqual([
+			{
+				employeeId: LEAD_1,
+				isManager: true,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			},
+			{
+				employeeId: MGR_ROLE_ONLY,
+				isManager: false,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			}
+		]);
+	});
+
+	it('removes an ordinary-role member omitted from a members-only edit instead of keeping them as a manager', async () => {
 		const { service, puts, stored } = setup();
 
 		await service.update(
@@ -345,23 +548,75 @@ describe('ProjectService.update', () => {
 
 		expect(puts[0].body.memberIds).toEqual([MEM_1, MEM_2]);
 		expect(puts[0].body.managerIds).toEqual([LEAD_1, MGR_ROLE_ONLY]);
-		expect(puts[0].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
-		expect(puts[0].body.public).toBe(false);
-		expect(
-			stored.members
-				.filter((m: any) => m.isManager)
-				.map((m: any) => m.employeeId)
-		).toEqual([LEAD_1, MGR_ROLE_ONLY]);
+		expect(puts[0].body.managerIds).not.toContain(ORDINARY_ROLE_MEM);
+		expect(stored.members).toEqual([
+			{
+				employeeId: MEM_1,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: MEM_2,
+				isManager: false,
+				roleId: null,
+				role: null
+			},
+			{
+				employeeId: LEAD_1,
+				isManager: true,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			},
+			{
+				employeeId: MGR_ROLE_ONLY,
+				isManager: false,
+				roleId: MANAGER_ROLE_ID,
+				role: MANAGER_ROLE
+			}
+		]);
+	});
 
-		await service.update(PROJECT_ID, await parse({ members: [] }));
-		expect(puts[1].body.memberIds).toEqual([]);
-		expect(puts[1].body.managerIds).toEqual([LEAD_1, MGR_ROLE_ONLY]);
-		expect(puts[1].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
+	it('updateProjectInputTransformer ignores non-MANAGER roles and unloaded roleIds when preserving managers', () => {
+		const transformed = updateProjectInputTransformer(
+			{ members: [MEM_1] },
+			{
+				members: [
+					{
+						employeeId: LEAD_1,
+						isManager: true,
+						roleId: null,
+						role: null
+					},
+					{
+						employeeId: MGR_ROLE_ONLY,
+						isManager: false,
+						roleId: MANAGER_ROLE_ID,
+						role: MANAGER_ROLE
+					},
+					{
+						employeeId: ORDINARY_ROLE_MEM,
+						isManager: false,
+						roleId: EMPLOYEE_ROLE_ID,
+						role: EMPLOYEE_ROLE
+					},
+					{
+						employeeId: VIEWER_ROLE_MEM,
+						isManager: false,
+						roleId: VIEWER_ROLE_ID,
+						role: VIEWER_ROLE
+					},
+					{
+						employeeId: UNLOADED_ROLE_MEM,
+						isManager: false,
+						roleId: MANAGER_ROLE_ID
+					}
+				]
+			} as any
+		);
 
-		await service.update(PROJECT_ID, await parse({ members: null } as any));
-		expect(puts[2].body.memberIds).toEqual([]);
-		expect(puts[2].body.managerIds).toEqual([LEAD_1, MGR_ROLE_ONLY]);
-		expect(puts[2].body.managerIds).not.toContain(CURRENT_EMPLOYEE_ID);
+		expect(transformed.memberIds).toEqual([MEM_1]);
+		expect(transformed.managerIds).toEqual([LEAD_1, MGR_ROLE_ONLY]);
 	});
 
 	it('sends all mapped fields on a full project update', async () => {

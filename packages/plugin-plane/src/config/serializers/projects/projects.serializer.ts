@@ -6,7 +6,8 @@ import {
 	IOrganizationProjectUpdateInput,
 	IProject,
 	IProjectMember,
-	IUpdateProjectInput
+	IUpdateProjectInput,
+	RolesEnum
 } from '@ever-gauzy/plugin-integration-plane-models';
 import { baseGetItemsWhereQuery } from '../query-params.serializers';
 import {
@@ -256,7 +257,8 @@ export function updateProjectInputTransformer(
 			: existingMembers
 					.filter(
 						(member) =>
-							(member.isManager || member.roleId) &&
+							(member.isManager ||
+								member.role?.name === RolesEnum.MANAGER) &&
 							member.employeeId
 					)
 					.map((member) => member.employeeId!);
