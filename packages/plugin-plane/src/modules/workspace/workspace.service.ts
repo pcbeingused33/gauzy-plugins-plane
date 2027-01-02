@@ -758,14 +758,25 @@ export class WorkspaceService extends ApiFetchService {
 			const parentIds = new Set<string>();
 
 			activityLogs?.forEach((log: any) => {
-				if (log.updatedFields?.includes('parentId')) {
-					log.updatedValues?.forEach((value: any) => {
-						if ('parentId' in value && value.parentId) {
-							parentIds.add(value.parentId);
-						}
-					});
-					log.previousValues?.forEach((value: any) => {
-						if ('parentId' in value && value.parentId) {
+				if (
+					Array.isArray(log?.updatedFields) &&
+					log.updatedFields.includes('parentId')
+				) {
+					const values = [
+						...(Array.isArray(log.updatedValues)
+							? log.updatedValues
+							: []),
+						...(Array.isArray(log.previousValues)
+							? log.previousValues
+							: [])
+					];
+					values.forEach((value: any) => {
+						if (
+							value !== null &&
+							typeof value === 'object' &&
+							'parentId' in value &&
+							value.parentId
+						) {
 							parentIds.add(value.parentId);
 						}
 					});
@@ -831,10 +842,16 @@ export class WorkspaceService extends ApiFetchService {
 						await commentDetailsByKey.get(detailsKey)!;
 
 					// Check if updatedValues contains organizationSprintId
-					const updatedSprintObj: any =
-						activityLog.updatedValues?.find(
-							(value) => 'organizationSprintId' in value
-						);
+					const updatedSprintObj: any = Array.isArray(
+						activityLog.updatedValues
+					)
+						? activityLog.updatedValues.find(
+								(value) =>
+									value !== null &&
+									typeof value === 'object' &&
+									'organizationSprintId' in value
+							)
+						: undefined;
 					let updatedSprint = null;
 
 					if (

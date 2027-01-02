@@ -25,6 +25,21 @@ import { getIssueRelationType } from '../tasks';
 import { actorDetailsTransformer } from '../user';
 import { parentActivityTransformer } from './parent-activities.serializer';
 
+function findActivityLogFieldValue(
+	values: IActivityLog['previousValues'] | null | undefined,
+	field: string
+): any {
+	if (!Array.isArray(values)) {
+		return undefined;
+	}
+
+	const entry = values.find(
+		(value) => value !== null && typeof value === 'object' && field in value
+	);
+
+	return entry ? entry[field] : undefined;
+}
+
 /**
  * Generates detailed information for a given activity log.
  *
@@ -85,11 +100,25 @@ const transformIssueActivityLog = (
 	oldStatusValue?: string,
 	parentTasks?: Map<string, any>
 ): IIssueActivity[] => {
-	const {
-		updatedFields = [],
-		updatedValues = [],
-		previousValues = []
-	} = activityLog;
+	const updatedFields = Array.isArray(activityLog.updatedFields)
+		? activityLog.updatedFields
+		: [];
+	const updatedValues = Array.isArray(activityLog.updatedValues)
+		? activityLog.updatedValues.filter(
+				(value) => value !== null && typeof value === 'object'
+			)
+		: [];
+	const previousValues = Array.isArray(activityLog.previousValues)
+		? activityLog.previousValues.filter(
+				(value) => value !== null && typeof value === 'object'
+			)
+		: [];
+	const normalizedActivityLog: IActivityLog = {
+		...activityLog,
+		updatedFields,
+		updatedValues,
+		previousValues
+	};
 
 	// Map of activity fields to their corresponding names
 	const activityFieldMap: { [key: string]: string } = {
@@ -139,18 +168,20 @@ const transformIssueActivityLog = (
 						? 'added assignee '
 						: `updated the ${activityField} to`;
 
-			const oldValue: any = previousValues[index][field];
+			const oldValue: any = findActivityLogFieldValue(
+				previousValues,
+				field
+			);
 			const newValue: any =
 				activityField === 'cycles'
 					? sprint?.name
-					: updatedValues[index][field];
+					: findActivityLogFieldValue(updatedValues, field);
 
-			const updatedCycleId = updatedValues.find(
-				(value) => 'organizationSprintId' in value
-			);
-			const cycleNewId = updatedCycleId
-				? updatedCycleId['organizationSprintId']
-				: null;
+			const cycleNewId =
+				findActivityLogFieldValue(
+					updatedValues,
+					'organizationSprintId'
+				) ?? null;
 
 			return {
 				/**
@@ -177,8 +208,8 @@ const transformIssueActivityLog = (
 		});
 
 	// Handle task status updates
-	if (updatedFields?.includes('taskStatusId')) {
-		const statusResult = statusActivityTransformer(activityLog)!;
+	if (updatedFields.includes('taskStatusId')) {
+		const statusResult = statusActivityTransformer(normalizedActivityLog)!;
 		const { previousEntity, updatedEntity } = statusResult;
 
 		activities.push({
@@ -195,13 +226,13 @@ const transformIssueActivityLog = (
 	}
 
 	// Handle parent task updates
-	if (updatedFields?.includes('parentId')) {
+	if (updatedFields.includes('parentId')) {
 		const {
 			previousEntity,
 			updatedEntity,
 			previousParentName,
 			updatedParentName
-		} = parentActivityTransformer(activityLog, parentTasks)!;
+		} = parentActivityTransformer(normalizedActivityLog, parentTasks)!;
 
 		const oldValue = previousParentName || previousEntity;
 		const newValue = updatedParentName || updatedEntity;
@@ -220,8 +251,10 @@ const transformIssueActivityLog = (
 	}
 
 	// Handle changes in assignees
-	if (updatedFields?.includes('members')) {
-		const { added, removed } = assigneesActivityTransformer(activityLog)!;
+	if (updatedFields.includes('members')) {
+		const { added, removed } = assigneesActivityTransformer(
+			normalizedActivityLog
+		)!;
 
 		if (added) {
 			const { members: addedMembers, verb: addedVerb } = added;
@@ -267,8 +300,10 @@ const transformIssueActivityLog = (
 	}
 
 	// Handle changes in tags
-	if (updatedFields?.includes('tags')) {
-		const { added, removed } = labelsActivityTransformer(activityLog);
+	if (updatedFields.includes('tags')) {
+		const { added, removed } = labelsActivityTransformer(
+			normalizedActivityLog
+		);
 
 		if (added) {
 			const { tags: addedTags, verb: addedVerb } = added;
@@ -308,8 +343,10 @@ const transformIssueActivityLog = (
 	}
 
 	// Handle changes in modules
-	if (updatedFields?.includes('modules')) {
-		const { added, removed } = modulesActivityTransformer(activityLog);
+	if (updatedFields.includes('modules')) {
+		const { added, removed } = modulesActivityTransformer(
+			normalizedActivityLog
+		);
 
 		if (added) {
 			const { modules: addedModules, verb: addedVerb } = added;
@@ -392,6 +429,33 @@ export function issueLinksActivities(
 
 		// Extract and normalize the action performed (verb) to lowercase
 		const verb = activityLog.action.toLocaleLowerCase();
+		const previousUrl = findActivityLogFieldValue(
+			activityLog.previousValues,
+			'url'
+		);
+		const updatedUrl = findActivityLogFieldValue(
+			activityLog.updatedValues,
+			'url'
+		);
+		const dataUrl =
+			activityLog.data !== null &&
+			typeof activityLog.data === 'object' &&
+			'url' in activityLog.data
+				? (activityLog.data as Partial<IResourceLink>).url
+				: undefined;
+
+		const oldValue =
+			verb === 'created'
+				? null
+				: verb === 'deleted'
+					? (previousUrl ?? dataUrl ?? link.url ?? null)
+					: (previousUrl ?? null);
+		const newValue =
+			verb === 'deleted'
+				? null
+				: verb === 'created'
+					? (dataUrl ?? link.url)
+					: (updatedUrl ?? dataUrl ?? link.url);
 
 		// Build the activity object containing information about the change to the link
 		return {
@@ -400,11 +464,8 @@ export function issueLinksActivities(
 			verb,
 			field: 'link',
 			comment: `${verb} a link`,
-			old_value:
-				verb === 'created'
-					? null
-					: (activityLog.previousValues![i]['link'] as any),
-			new_value: link.url,
+			old_value: oldValue,
+			new_value: newValue,
 			old_identifier: null,
 			new_identifier: link.id
 		};
