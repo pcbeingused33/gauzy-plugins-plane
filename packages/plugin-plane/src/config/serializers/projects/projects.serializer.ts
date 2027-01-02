@@ -3,6 +3,7 @@ import {
 	ID,
 	IOrganizationProject,
 	IOrganizationProjectCreateInput,
+	IOrganizationProjectUpdateInput,
 	IProject,
 	IProjectMember,
 	IUpdateProjectInput
@@ -172,6 +173,94 @@ export function createProjectInputTransformer(
 		tenantId: currentTenantId(),
 		organizationId: getCurrentOrganizationSlug()
 	};
+
+	if ('archived_at' in input) {
+		if (isNotEmpty(input.archived_at)) {
+			data.archivedAt = input.archived_at;
+			data.isArchived = true;
+		} else {
+			data.archivedAt = null; // `undefined` would be left out of the JSON body
+			data.isArchived = false;
+		}
+	}
+
+	return data;
+}
+
+/**
+ * Transforms a partial project update input into the subset of Gauzy fields
+ * that were explicitly provided, preserving untouched attributes and memberships.
+ *
+ * @param {IUpdateProjectInput} input - The partial update input for a project.
+ * @param {IOrganizationProject} [existingProject] - The current project in Gauzy, used to preserve memberships when only one of `members` or `project_lead` is updated.
+ * @returns {Partial<Omit<IOrganizationProjectUpdateInput, 'archivedAt'>> & { archivedAt?: Date | null }} - The partial update payload for Gauzy.
+ */
+export function updateProjectInputTransformer(
+	input: IUpdateProjectInput,
+	existingProject?: IOrganizationProject
+): Partial<Omit<IOrganizationProjectUpdateInput, 'archivedAt'>> & {
+	archivedAt?: Date | null;
+} {
+	const data: Partial<Omit<IOrganizationProjectUpdateInput, 'archivedAt'>> & {
+		archivedAt?: Date | null;
+	} = {};
+
+	if (input.name !== undefined) {
+		data.name = input.name;
+	}
+	if (input.identifier !== undefined) {
+		data.code = input.identifier;
+	}
+	if (input.description !== undefined) {
+		data.description = input.description;
+	}
+	if (input.start_date !== undefined) {
+		data.startDate = input.start_date;
+	}
+	if (input.target_date !== undefined) {
+		data.endDate = input.target_date;
+	}
+	if (input.cover_image !== undefined) {
+		data.imageUrl = input.cover_image;
+	}
+	if (input.network !== undefined && input.network !== null) {
+		data.public = input.network === 0 ? false : true;
+	}
+	if (input.default_assignee !== undefined) {
+		data.defaultAssigneeId = input.default_assignee;
+	}
+
+	const hasMembersUpdate = input.members !== undefined;
+	const hasLeadUpdate = input.project_lead !== undefined;
+
+	if (hasMembersUpdate || hasLeadUpdate) {
+		const existingMembers = existingProject?.members ?? [];
+
+		data.memberIds = hasMembersUpdate
+			? (Array.isArray(input.members)
+					? assignMembersToProjectTransformer(
+							input.members.filter(Boolean)
+						)
+					: []
+				).filter(Boolean)
+			: existingMembers
+					.map((member) => member.employeeId)
+					.filter((employeeId): employeeId is ID =>
+						Boolean(employeeId)
+					);
+
+		data.managerIds = hasLeadUpdate
+			? isNotEmpty(input.project_lead)
+				? [input.project_lead!]
+				: []
+			: existingMembers
+					.filter(
+						(member) =>
+							(member.isManager || member.roleId) &&
+							member.employeeId
+					)
+					.map((member) => member.employeeId!);
+	}
 
 	if ('archived_at' in input) {
 		if (isNotEmpty(input.archived_at)) {

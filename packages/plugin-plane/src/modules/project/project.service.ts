@@ -35,7 +35,8 @@ import {
 	getProjectsResponse,
 	isEmpty,
 	MEMBER_DEFAULT_VIEW_PROPS,
-	projectRelations
+	projectRelations,
+	updateProjectInputTransformer
 } from '../../config';
 import { ApiFetchService } from '../api-fetch/api-fetch.service';
 import { WorkspaceService } from '../workspace/workspace.service';
@@ -401,58 +402,42 @@ export class ProjectService extends ApiFetchService {
 	 */
 	async update(id: ID, input: IUpdateProjectInput): Promise<IProject> {
 		try {
-			// Extract members from the input if provided. ever-gauzy fork: `estimate` is the project's "Estimates"
-			// switch (an estimate id turns it on, null turns it off), stored in Gauzy's project settings below.
-			const { members, estimate, ...restInput } = input;
+			// ever-gauzy fork: `estimate` is the project's "Estimates" switch (an estimate id turns it on,
+			// null turns it off), stored in Gauzy's project settings below.
+			const { estimate, ...projectInput } = input;
 
-			// Retrieve the project details from a remote source
+			// Retrieve the project details from a remote source before building the update payload
 			const project = await this.getExternalProject(id, ['members']);
 
 			if (!project) {
 				throw new BadRequestException('Project could not be found');
 			}
 
-			// ever-gauzy fork: the Estimates switch sends only `estimate`. Rewriting the project from the transformer
-			// would also reset fields that were not sent (it defaults `public`, the managers, …), so only a PATCH with
-			// other fields goes through the full update.
-			const hasProjectChanges =
-				members !== undefined || Object.keys(restInput).length > 0;
+			// Transform only the fields provided in the PATCH so untouched fields and memberships stay intact;
+			// skip the project PUT when only `estimate` or Plane-only fields were sent.
+			const transformedInput = updateProjectInputTransformer(
+				projectInput,
+				project
+			);
 
 			let updatedProject: IOrganizationProject = project;
 
-			if (hasProjectChanges) {
-				// Transform the input using the transformer function
-				const transformedInput =
-					createProjectInputTransformer(restInput);
-
-				// Destructure the project object to exclude 'members' and construct `projectWithoutMembers`. The
-				// estimation switch is left out so this write cannot put back a stale value.
+			if (Object.keys(transformedInput).length > 0) {
+				// Destructure the project object to exclude 'members' and the estimation switch so this write
+				// cannot send relation objects back or put back a stale estimation setting.
 				const {
-					members: existingMembers = [],
+					members: _existingMembers,
 					isTaskSizeEstimationEnabled: _storedEstimation,
 					...projectWithoutMembers
 				} = project;
-
-				// Assign existing members if new members are not provided
-				const memberIds = members
-					? assignMembersToProjectTransformer(members)
-					: existingMembers.map((m) => m.employeeId);
-
-				// Create the final body for the PUT request by merging objects
-				const body = {
-					...projectWithoutMembers,
-					...transformedInput,
-					memberIds
-				};
 
 				updatedProject = (
 					await this.apiFetch({
 						method: 'PUT',
 						path: `${this.path}/${id}`,
 						body: {
-							...project,
-							isTaskSizeEstimationEnabled: undefined,
-							...body
+							...projectWithoutMembers,
+							...transformedInput
 						}
 					})
 				).data;
