@@ -165,8 +165,8 @@ export function createViewInputTransformer(
 /**
  * @description Transform update data from incoming body request to accepted naming of external API
  * @param {IUpdateViewInput} view - Incoming Body Request
- * @param {ID} [organizationId] - Optional Organization ID (If view belongs to specific Organization)
  * @param {ID} [projectId] - Optional Project ID (If view belongs to specific Project)
+ * @param {ID} [organizationId] - Optional Organization ID (If view belongs to specific Organization)
  * @param {ID} [moduleId] - Optional Module ID (If view belongs to specific Module)
  * @param {ID} [sprintId] - Optional Sprint ID (If view belongs to specific Sprint)
  * @returns {ITaskViewUpdateInput} A transformed body request
@@ -178,26 +178,47 @@ export function updateViewInputTransformer(
 	moduleId?: ID,
 	sprintId?: ID
 ): ITaskViewUpdateInput {
-	// Default values if some properties are missing
-	const defaultView: ICreateViewInput = {
-		filters: {},
-		rich_filters: {},
-		display_filters: {},
-		display_properties: {},
-		name: view.name!
-	};
+	const body: ITaskViewUpdateInput = {};
 
-	// Merge partial `view` with default values
-	const completeView = { ...defaultView, ...view };
+	if (view.name !== undefined) {
+		body.name = view.name;
+	}
+	if (view.description !== undefined) {
+		body.description = view.description;
+	}
+	if (view.access !== undefined) {
+		body.visibilityLevel =
+			view.access === 1
+				? VisibilityLevelEnum.TEAM_AND_PROJECT
+				: VisibilityLevelEnum.ORGANIZATION;
+	}
 
-	// Reuse of create transform function
-	return createViewInputTransformer(
-		completeView,
-		projectId,
-		moduleId,
-		sprintId,
-		organizationId
-	);
+	const nextFilters = view.rich_filters ?? view.filters;
+	if (nextFilters != null) {
+		body.queryParams = filtersToQueryParams(nextFilters);
+		body.filterOptions = nextFilters;
+	}
+
+	if (view.display_filters !== undefined) {
+		body.displayOptions = view.display_filters;
+	}
+	if (view.display_properties !== undefined) {
+		body.properties = view.display_properties as Record<string, boolean>;
+	}
+	if (organizationId) {
+		body.organizationId = organizationId;
+	}
+	if (projectId) {
+		body.projectId = projectId;
+	}
+	if (moduleId) {
+		body.projectModuleId = moduleId;
+	}
+	if (sprintId) {
+		body.organizationSprintId = sprintId;
+	}
+
+	return body;
 }
 
 /**
